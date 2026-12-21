@@ -1,6 +1,7 @@
 import { cookies, headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { BACKEND_ACTION_TIMEOUT_MS, BACKEND_URL } from "./config";
+import { readSessionClaims, type SessionClaims } from "./session-claims";
 
 export const SESSION_COOKIE = "verity_jwt";
 
@@ -18,19 +19,17 @@ export async function readJsonBody(
   }
 }
 
+/** The session cookie's account and expiry, read without verifying it — see
+ * readSessionClaims. */
+export async function unverifiedSession(): Promise<SessionClaims> {
+  return readSessionClaims((await cookies()).get(SESSION_COOKIE)?.value);
+}
+
 /** The signed-in account, read from the session cookie without verifying
  * it — good enough to address a request or for display, never to authorise one (the backend
  * verifies the token itself on every call). */
 export async function unverifiedSessionAccount(): Promise<string | null> {
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (!token) return null;
-  try {
-    const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-    if (payload.exp && Date.now() >= payload.exp * 1000) return null;
-    return typeof payload.sub === "string" ? payload.sub : null;
-  } catch {
-    return null;
-  }
+  return (await unverifiedSession()).account;
 }
 
 /** Kept for backwards compatibility with display-only callers; see unverifiedSessionAccount. */

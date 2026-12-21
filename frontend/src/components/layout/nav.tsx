@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { List, X } from "@phosphor-icons/react/dist/ssr";
@@ -22,9 +22,22 @@ const LINKS = [
 
 export function Nav() {
   const pathname = usePathname();
-  const { account, connecting, networkOk, problem, login, logout, dismissProblem } = useWallet();
+  const { account, restoring, connecting, networkOk, problem, login, logout, dismissProblem } = useWallet();
   const [menuOpen, setMenuOpen] = useState(false);
   const persistentProblem = problem?.code === "wrong-network" && !networkOk;
+  const toggleRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        toggleRef.current?.focus();
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   return (
     <header className="sticky top-0 z-20 border-b border-border-subtle bg-surface/90 backdrop-blur">
@@ -62,7 +75,13 @@ export function Nav() {
         <div className="flex items-center gap-2 sm:gap-3">
           <ThemeToggle />
           <LiveStatus message={connecting ? "Connecting..." : ""} />
-          {account ? (
+          {restoring ? (
+            // Inert while the session is still being checked: "Connect wallet"
+            // here would start a sign-in nobody may need.
+            <Button variant="secondary" disabled aria-busy="true">
+              Checking session...
+            </Button>
+          ) : account ? (
             <div className="flex items-center gap-2">
               <span className="hidden font-mono text-xs text-text-secondary sm:inline">
                 {truncateMiddle(account, 4, 4)}
@@ -77,6 +96,7 @@ export function Nav() {
             </Button>
           )}
           <Button
+            ref={toggleRef}
             variant="ghost"
             className="px-2 md:hidden"
             aria-label={menuOpen ? "Close menu" : "Open menu"}

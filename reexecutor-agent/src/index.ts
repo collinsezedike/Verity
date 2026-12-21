@@ -16,6 +16,8 @@ import {
 } from "./sep10.js";
 import { findConfigMismatches, type BackendConfig } from "./config.js";
 import { ApiError, createWorker } from "./worker.js";
+import { createWorkerMetrics, startMetricsServer } from "./metrics.js";
+import { handleStopSignals, runUntilStopped, SHUTDOWN_GRACE_MS } from "./shutdown.js";
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -123,6 +125,8 @@ async function main() {
   // How long a retrieval target may stay unreachable before this worker
   // concludes it is the target's fault (never longer than half the window).
   const retrievalRetryBudgetS = numberEnv("RETRIEVAL_RETRY_BUDGET_S", 120, 1);
+  // Assignments replayed at the same time; each replay has its own thread.
+  const replayConcurrency = numberEnv("REPLAY_CONCURRENCY", 1, 1);
   // Any endpoint this worker must be able to reach anyway. If even this fails,
   // the problem is our network, and an unreachable target proves nothing.
   const connectivityCheckUrl = process.env.CONNECTIVITY_CHECK_URL || rpcUrl;
@@ -130,6 +134,10 @@ async function main() {
   // be reachable to prove internet access before voting mismatch on an unreachable target.
   const internetCheckUrl = process.env.INTERNET_CHECK_URL || defaultInternetCheckUrl(networkPassphrase);
   const once = process.argv.includes("--once");
+  // Opt-in health and metrics listener: nothing listens without METRICS_PORT.
+  // `||`, not `??`: an empty METRICS_HOST would listen on every interface.
+  const metricsPort = process.env.METRICS_PORT ? numberEnv("METRICS_PORT", 0, 1) : undefined;
+  const metricsHost = process.env.METRICS_HOST || "127.0.0.1";
   // SEP-10 trust anchors. All three are optional: anything missing is
   // discovered once from the backend's /.well-known/stellar.toml at startup,
   // so pnpm dev and the compose fleet need no extra configuration. Set them to
@@ -211,18 +219,52 @@ async function main() {
     }
   }
 
+  // Handlers go in before anything runs: as PID 1 in a container the process
+  // would otherwise ignore SIGTERM until Docker kills it.
+  const stopping = new AbortController();
+  let polling = false;
+
+  const metrics = createWorkerMetrics({
+    pollIntervalMs: pollMs,
+    votingBlockedUntil: () => worker.votingBlockedUntil,
+  });
+
   const worker = createWorker({
+    stopping: stopping.signal,
+    events: metrics.events,
     api,
     client,
     publicKey,
     heartbeatIntervalMs: heartbeatMs,
+    pollIntervalMs: pollMs,
+    replayConcurrency,
     retrievalRetryBudgetS,
     connectivityCheckUrl,
     internetCheckUrl,
   });
 
+  handleStopSignals(stopping, (signal) => {
+    // Still starting up: there is nothing to finish.
+    if (!polling) {
+      console.log(`[reexecutor-agent] ${signal} received, stopped`);
+      process.exit(0);
+    }
+    const busy = worker.inProgress();
+    console.log(
+      `[reexecutor-agent] ${signal} received, stopping` +
+        (busy.length ? `; waiting up to ${SHUTDOWN_GRACE_MS / 1000}s for submission #${busy.join(", #")}` : "")
+    );
+    // No more heartbeats, so the backend stops handing this worker seats.
+    worker.stop();
+  });
+
   console.log(`[reexecutor-agent] starting as ${publicKey}`);
   console.log(`[reexecutor-agent] replay engine: ${REPLAY_ENGINE}`);
+  if (metricsPort !== undefined) {
+    // Up before the first backend call, so /healthz answers 503 during startup.
+    await startMetricsServer(metricsPort, metricsHost, metrics.health, metrics.registry);
+    console.log(`[reexecutor-agent] health and metrics on http://${metricsHost}:${metricsPort}`);
+  }
   await warnIfProbePrivateAndNoInternet(connectivityCheckUrl, internetCheckUrl);
   if (isInsecureBackendUrl(backendUrl)) {
     console.warn(
@@ -248,23 +290,33 @@ async function main() {
     console.warn("[reexecutor-agent] not approved as a voter — on a deployment with the allow-list on, no work is assigned until the admin approves this account");
   }
 
-  if (once) {
-    await worker.pollOnce();
-    return;
-  }
+  polling = true;
   // A replay can run for minutes; the assignment poll cannot, so liveness
   // is reported on its own timer. A backend that predates the endpoint
   // answers 404 and the poll keeps the worker online as before.
-  worker.startHeartbeat();
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    try {
-      await worker.pollOnce();
-    } catch (err) {
+  if (!once) worker.startHeartbeat();
+  const finished = await runUntilStopped({
+    pollOnce: () => worker.pollOnce(),
+    pollMs,
+    stopping: stopping.signal,
+    once,
+    onPollError: (err) => {
+      if (once) throw err;
       console.error(`${tag} poll failed, will retry:`, (err as Error).message);
-    }
-    await new Promise((r) => setTimeout(r, pollMs));
+    },
+  });
+  if (!stopping.signal.aborted) return;
+  worker.stop();
+  if (!finished) {
+    const busy = worker.inProgress();
+    console.warn(
+      `[reexecutor-agent] not finished after ${SHUTDOWN_GRACE_MS / 1000}s, abandoning ` +
+        (busy.length ? `submission #${busy.join(", #")} (a vote already sent may still land)` : "the poll in progress")
+    );
   }
+  console.log("[reexecutor-agent] stopped");
+  // Explicit: abandoned work would otherwise keep the process alive.
+  process.exit(0);
 }
 
 const isMain =

@@ -15,8 +15,15 @@ Object.assign(process.env, {
   HOME_DOMAIN: "localhost",
 });
 
-const { assignmentSeed, rankBySeed, replayWantCount, needsFullQuorum, canCastVote, eligibilityFrom } =
-  await import("./assignment.js");
+const {
+  assignmentSeed,
+  rankBySeed,
+  replayWantCount,
+  needsFullQuorum,
+  canCastVote,
+  eligibilityFrom,
+  filterEligibleReexecutors,
+} = await import("./assignment.js");
 
 test("assignmentSeed produces deterministic sha256 golden vector", () => {
   const seed = assignmentSeed("11111111-1111-1111-1111-111111111111", "7");
@@ -166,3 +173,61 @@ test("eligibilityFrom reads the live floor and allow-list from the contract conf
     minStakeFloor: big,
   });
 });
+
+test("filterEligibleReexecutors excludes the submitting agent account when present", () => {
+  const accounts = [
+    { stellar_account: "agent-submitter" },
+    { stellar_account: "reexecutor-1" },
+    { stellar_account: "reexecutor-2" },
+  ];
+  const filtered = filterEligibleReexecutors(accounts, "agent-submitter");
+  assert.deepEqual(
+    filtered.map((r) => r.stellar_account),
+    ["reexecutor-1", "reexecutor-2"]
+  );
+});
+
+test("filterEligibleReexecutors preserves all accounts when excludeAgentId is not provided or not present", () => {
+  const accounts = [
+    { stellar_account: "reexecutor-1" },
+    { stellar_account: "reexecutor-2" },
+  ];
+  assert.deepEqual(filterEligibleReexecutors(accounts, null), accounts);
+  assert.deepEqual(filterEligibleReexecutors(accounts, undefined), accounts);
+  assert.deepEqual(filterEligibleReexecutors(accounts, "nonexistent-agent"), accounts);
+});
+
+test("rankedLiveReexecutors logic with excluded agent preserves determinism among remaining eligible re-executors", () => {
+  const seed = assignmentSeed("11111111-1111-1111-1111-111111111111", "7");
+  const accounts = [
+    { stellar_account: "acct-a" },
+    { stellar_account: "acct-b" },
+    { stellar_account: "acct-c" },
+    { stellar_account: "acct-d" },
+  ];
+  // Normally ranked1 is ["acct-d", "acct-a", "acct-c", "acct-b"]
+  // If acct-d is the submitting agent, the ranking among the rest should be ["acct-a", "acct-c", "acct-b"]
+  const eligible = filterEligibleReexecutors(accounts, "acct-d");
+  const ranked = rankBySeed(seed, eligible);
+  assert.deepEqual(
+    ranked.map((r) => r.stellar_account),
+    ["acct-a", "acct-c", "acct-b"]
+  );
+});
+
+test("with the submit ledger's hash the seed is sha256(chainSubmissionId | ledgerHash)", () => {
+  const hash = "abc123ledgerhash";
+  const seed = assignmentSeed("11111111-1111-1111-1111-111111111111", "7", hash);
+  assert.equal(seed, "dce4b0191f01667a7e5893daf130f5e7b0921aebda3fc46ef5a939e6c51766f8");
+  // The draft id, which the agent knows before signing, no longer matters...
+  assert.equal(assignmentSeed("22222222-2222-2222-2222-222222222222", "7", hash), seed);
+  // ...and another ledger gives another seed.
+  assert.notEqual(assignmentSeed("11111111-1111-1111-1111-111111111111", "7", "otherledgerhash"), seed);
+  assert.deepEqual(
+    rankBySeed(seed, ["acct-a", "acct-b", "acct-c", "acct-d"].map((stellar_account) => ({ stellar_account }))).map(
+      (r) => r.stellar_account
+    ),
+    ["acct-b", "acct-d", "acct-c", "acct-a"]
+  );
+});
+

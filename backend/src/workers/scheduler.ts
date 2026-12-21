@@ -19,6 +19,7 @@ import { recordTerminalVerdict } from "../modules/submissions/verdict.js";
 import { exportAttestation } from "../modules/attestations/export.js";
 import { escalateToFullReplay, topUpAssignments } from "../modules/reexecutors/assignment.js";
 import { recordOpenedChallenge } from "../modules/submissions/challenge.js";
+import { retryWebhooksOnce } from "../modules/webhooks/dispatcher.js";
 import type { ChainTxStatus } from "../modules/submissions/supersede.js";
 import { adoptSubmission, maybeEarlyFinalize } from "./indexer.js";
 import { decideDraftPurge } from "./draft-purge.js";
@@ -350,6 +351,8 @@ export async function purgeDraftsOnce(): Promise<number> {
     .selectFrom("submission")
     .select([
       "id",
+      "agent_id",
+      "assignment_entropy",
       "task_type",
       "escrow_value",
       "min_challenger_bond",
@@ -382,8 +385,9 @@ export async function purgeDraftsOnce(): Promise<number> {
         now,
       });
 
-      if (decision === "adopt") {
-        const returnValue = tx && tx.status === "SUCCESS" && tx.returnValue ? scValToNative(tx.returnValue) : null;
+      // "adopt" is only decided for a successful transaction.
+      if (decision === "adopt" && tx?.status === "SUCCESS") {
+        const returnValue = tx.returnValue ? scValToNative(tx.returnValue) : null;
         if (typeof returnValue !== "bigint") {
           console.error(
             `[scheduler] relayed draft ${draft.id} (tx ${draft.chain_tx_hash}) succeeded on-chain but returned no u64 submission id; keeping draft for indexer`
@@ -392,7 +396,7 @@ export async function purgeDraftsOnce(): Promise<number> {
           continue;
         }
         const chainSubmissionId = returnValue.toString();
-        await adoptSubmission(draft, chainSubmissionId, draft.chain_tx_hash!);
+        await adoptSubmission(draft, chainSubmissionId, draft.chain_tx_hash!, tx.ledger);
         console.info(
           `[scheduler] adopted relayed draft ${draft.id} as chain submission #${chainSubmissionId} (tx ${draft.chain_tx_hash})`
         );
@@ -723,6 +727,7 @@ export async function reconcileOnce(): Promise<number> {
 export function startScheduler(intervalMs = 10000): { stop: () => void } {
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
+  let retryTimer: NodeJS.Timeout | undefined;
   const step = async (name: string, fn: () => Promise<number>) => {
     try {
       await fn();
@@ -742,6 +747,20 @@ export function startScheduler(intervalMs = 10000): { stop: () => void } {
     await step("purge-drafts", purgeDraftsOnce);
     if (!stopped) timer = setTimeout(tick, intervalMs);
   };
+  // Webhook retries wait on other people's servers, so they run on their own
+  // loop: a slow receiver must not hold up finalization or settlement.
+  const retryTick = async () => {
+    if (stopped) return;
+    await step("retry-webhooks", retryWebhooksOnce);
+    if (!stopped) retryTimer = setTimeout(retryTick, intervalMs);
+  };
   timer = setTimeout(tick, intervalMs);
-  return { stop: () => { stopped = true; if (timer) clearTimeout(timer); } };
+  retryTimer = setTimeout(retryTick, intervalMs);
+  return {
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
+    },
+  };
 }

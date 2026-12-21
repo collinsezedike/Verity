@@ -10,9 +10,10 @@ import { registerReexecutor, relayReexecutorStake, ActionTimeoutError } from "..
 import { assertWalletNetwork, signXdr, WalletError, wrongNetworkMessage } from "../../../lib/wallet";
 import { NETWORK_PASSPHRASE, explorerUrl } from "../../../lib/config";
 import {
+  amountFieldError,
   formatUnits,
   mapTrustlineError,
-  parseUnits,
+  parseXlmAmount,
   resolveBondAsset,
   trustlineNote,
 } from "../../../lib/format";
@@ -23,7 +24,7 @@ type Status = "idle" | "checking" | "building" | "signing" | "relaying" | "done"
 /** `config` is the contract's live rule set: the stake floor, the slash
  * rate, and whether voting needs the admin's approval. */
 export function RegisterReexecutorForm({ config }: { config: GateConfig }) {
-  const { account, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
+  const { account, restoring, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
   const asset = resolveBondAsset(config.bond_asset);
   // Twice the floor by default: a single slash then leaves the account active.
   const [stakeInput, setStakeInput] = useState(
@@ -37,7 +38,9 @@ export function RegisterReexecutorForm({ config }: { config: GateConfig }) {
 
   const floor = BigInt(config.min_stake_floor);
   const floorFormatted = formatUnits(config.min_stake_floor, asset.decimals, asset.symbol);
-  const stake = parseUnits(stakeInput, asset.decimals);
+  const stakeParsed = parseXlmAmount(stakeInput, asset.decimals);
+  const stake = stakeParsed.ok ? stakeParsed.stroops : null;
+  const stakeError = amountFieldError(stakeInput, asset.decimals);
   const belowFloor = stake !== null && stake < floor;
   const wrongNetworkNotice = !networkOk
     ? problem?.code === "wrong-network"
@@ -74,11 +77,12 @@ pnpm --filter @verity/reexecutor-agent start`;
   async function handleRegister() {
     if (!account || !networkOk) return;
     setError(null);
-    if (stake === null) {
-      setError(`Enter the stake as a positive ${asset.symbol} amount, for example 1000.`);
+    if (!stakeParsed.ok) {
+      setError(stakeParsed.reason);
       setStatus("error");
       return;
     }
+    const stake = stakeParsed.stroops;
     try {
       setStatus("checking");
       await assertWalletNetwork(config.network_passphrase);
@@ -198,9 +202,15 @@ pnpm --filter @verity/reexecutor-agent start`;
                   inputMode="decimal"
                   value={stakeInput}
                   onChange={(e) => setStakeInput(e.target.value)}
-                  aria-describedby="stake-help"
+                  aria-describedby={stakeError ? "stake-help stake-error" : "stake-help"}
+                  aria-invalid={stakeError ? true : undefined}
                   className="w-full max-w-xs rounded-lg border border-border-strong bg-surface px-3 py-2 font-mono text-sm outline-none focus:border-accent"
                 />
+                {stakeError && (
+                  <p id="stake-error" role="alert" className="text-xs text-status-slashed">
+                    {stakeError}
+                  </p>
+                )}
                 <p id="stake-help" className={belowFloor ? "text-xs text-status-pending" : "text-xs text-text-tertiary"}>
                   {belowFloor
                     ? `Below the ${floorFormatted} floor: this would be staked, but the account would not be assigned work.`
@@ -230,7 +240,11 @@ pnpm --filter @verity/reexecutor-agent start`;
                 </div>
               )}
 
-              {account ? (
+              {restoring ? (
+                <Button disabled aria-busy="true">
+                  Checking session...
+                </Button>
+              ) : account ? (
                 <Button onClick={handleRegister} disabled={busy || !networkOk} aria-busy={busy}>
                   {stepLabel}
                 </Button>

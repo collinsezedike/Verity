@@ -227,7 +227,7 @@ does not appear in `docker inspect`, process arguments, or Compose files:
 ```bash
 umask 077 && printf '%s\n' 'S...' > rex.secret
 
-docker run -d --name verity-rex --restart unless-stopped \
+docker run -d --name verity-rex --restart unless-stopped --stop-timeout 30 \
   -e BACKEND_URL=https://<verity-backend> -e ESCROW_GATE_CONTRACT_ID=C... \
   -e REEXECUTOR_SECRET_KEY_FILE=/run/secrets/rex -v $PWD/rex.secret:/run/secrets/rex:ro \
   ghcr.io/devqwinb/verity-reexecutor:<version>
@@ -244,6 +244,7 @@ services:
   verity-rex:
     image: ghcr.io/devqwinb/verity-reexecutor:<version>
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       BACKEND_URL: https://<verity-backend>
       ESCROW_GATE_CONTRACT_ID: C...
@@ -251,6 +252,32 @@ services:
     volumes:
       - ./rex.secret:/run/secrets/rex:ro
 ```
+
+### Stopping the worker
+
+On the first `SIGTERM` or `SIGINT` (`docker stop`, `docker compose down`, Ctrl-C) the worker
+starts no new assignment, stops its heartbeat, gives the assignment in progress up to 25 s to
+finish, including its vote, and exits with code `0`. The log names any submission it had to
+abandon; it is picked up again after a restart. A second signal exits at once with code `130`
+(a repeat within half a second is ignored, since `pnpm start` forwards Ctrl-C a second time).
+Allow more than 25 s for the container to stop: `docker-compose.yml` sets
+`stop_grace_period: 30s`, and with `docker run` pass `--stop-timeout 30` (as above).
+
+### Health and metrics
+
+With `METRICS_PORT` set, the worker serves two endpoints:
+
+- `GET /healthz` answers `200` while the last successful assignment poll is less than
+  `3 x POLL_INTERVAL_MS` old and `503` otherwise, with `last_poll_ok_at`, `voting_blocked_until`
+  and `heartbeat_failing`. The worker does not poll again until the assignments of the last poll
+  are done, nor while the contract refuses its votes, so both show as `503`.
+- `GET /metrics` is Prometheus text: `verity_reexecutor_polls_total`, `_votes_total`,
+  `_vote_errors_total`, `_replay_duration_seconds`, `_replay_infrastructure_errors_total`,
+  `_retrieval_transient_total`, `_assignments_pending`, `_voting_blocked`,
+  `_heartbeat_failures_total` and `_last_poll_success_timestamp_seconds`.
+
+The image and `docker-compose.yml` health checks call `/healthz` when `METRICS_PORT` is set.
+Docker only marks the container unhealthy; it does not restart it on that alone.
 
 ### Environment variables
 
@@ -265,6 +292,9 @@ services:
 | `POLL_INTERVAL_MS` | `3000` | Milliseconds between assignment polls (minimum `250`). |
 | `HEARTBEAT_INTERVAL_MS` | `15000` | Milliseconds between background liveness heartbeats (`POST /v1/reexecutors/:id/heartbeat`, minimum `1000`); keep well under the backend's `REEXECUTOR_LIVENESS_S` (`60` s). |
 | `RETRIEVAL_RETRY_BUDGET_S` | `120` | Seconds an unreachable retrieval target is retried before checking outbound connectivity and voting mismatch (capped at half the submission's challenge window, minimum `1`). |
+| `REPLAY_CONCURRENCY` | `1` | Assignments worked on at the same time (minimum `1`). Votes are still sent one at a time. |
+| `METRICS_PORT` | *(unset)* | Port for `GET /healthz` and `GET /metrics`. Nothing listens when unset. |
+| `METRICS_HOST` | `127.0.0.1` | Address the health and metrics listener binds. It has no authentication. |
 | `CONNECTIVITY_CHECK_URL` | `SOROBAN_RPC_URL` | Endpoint probed before blaming a retrieval target for a transient network failure; if unreachable, the worker casts no vote. |
 
 ## Writing replayable work
@@ -377,6 +407,10 @@ Deterministic tasks run in a sandboxed JavaScript runtime:
     any other non-identity encoding, or a body that fails to decompress, is a mismatch. The status of a
     non-2xx response decides on its own, whatever its encoding. Bodies are always decoded as UTF-8,
     with one leading byte-order mark (BOM) removed; the `charset` parameter is ignored.
+    A failed assignment is retried with exponential backoff and jitter (twice the poll interval,
+    doubling up to 60 s), never past the time left to vote. A longer `Retry-After` on a 429 or 503
+    is honoured, but an attempt still runs when the retry budget ends, before any mismatch vote.
+    Assignments whose deadline is closest run first.
 15. **JSON pointers.** If the response body is JSON, an optional RFC 6901 pointer (e.g. `/data/0/price`)
     selects the targeted value (`~1` escapes `/`, `~0` escapes `~`). The pointer must start
     with `/`; an empty pointer `""` selects the entire document. A pointer that fails to resolve
@@ -517,7 +551,7 @@ call it was built for.
 | `POST /v1/reexecutors/:id/relay` | Bearer | relay a signed stake or withdrawal (403 unless yours) |
 | `POST /v1/reexecutors/:id/heartbeat` | Bearer | marks a worker online without fetching work (204; 403 unless yours) |
 | `POST /v1/reexecutors/sync` | Bearer | mirror existing on-chain stake |
-| `GET /v1/reexecutors[/:id]` | — | stake, standing, record |
+| `GET /v1/reexecutors[/:id]` | — | stake, standing, record; the list is paginated (`?limit=&offset=`, default 50, max 200, total in `x-total-count`) |
 | `GET /v1/reexecutors/:id/assignments` | Bearer | work queue (403 for another account's id) |
 | `GET /v1/challenges` | — | |
 | `GET /v1/taxonomy` | — | |
@@ -760,15 +794,17 @@ An application-level address check is not network isolation: operators should
 also enforce outbound egress filtering on the host for the backend and
 re-executor workers.
 
-**Delivery is best-effort: one attempt, no retry.** A delivery times out
-after 5 seconds. HTTP 2xx counts as delivered; other responses, timeouts,
-redirects, and transport failures count as failed. The backend records
-delivery attempts internally but provides no delivery-history API.
-Deliveries run in the background after the verdict is recorded and never
-block verdict handling. Failed HTTP responses and transport errors are
-recorded in `webhook_delivery` and logged by the dispatcher; a delivery still
-in flight when the process exits stays `pending`.
-No delivery to a receiver is guaranteed.
+**Delivery is best-effort, with retries.** A delivery times out after 5
+seconds and counts as delivered only on HTTP 2xx. Timeouts, transport errors,
+5xx, 408 and 429 are retried up to 8 attempts in total, waiting 1, 2, 4, 8, 16,
+32 and then 64 minutes between them (about two hours); other 4xx answers and
+redirects are final. Every attempt keeps the same `x-verity-delivery` id, is
+signed with a fresh timestamp, and re-runs the address check. Inactive
+subscriptions are not retried. Retries run on the backend's workers
+(`RUN_WORKERS`); a delivery that was still `pending` when the process exited is
+picked up once it is 5 minutes old. The backend records attempts internally but
+provides no delivery-history API. Sending happens after the verdict is recorded
+and never blocks it. No delivery to a receiver is guaranteed.
 
 
 ### Verify an attestation
@@ -799,12 +835,18 @@ The response contains `payload`, `canonical`, `signature`,
 - `signer` is the attestation signing key's Stellar G-address, also recorded as
   `payload.attestor.stellar_account`. It is the keeper unless the operator set
   `ATTESTATION_SIGNING_SECRET`, in which case it is that separate key. Pin it to
-  the key your deployment operator publishes (the `keeper_public_key` in your
-  trusted `deployments/<name>.json` when no separate key is set). If the
-  signing key rotates, **independently** verify the replacement public key with
-  your deployment operator and explicitly pin it with
-  `TRUSTED_KEEPER_PUBLIC_KEY` for new attestations. Keep the old pin for
-  historical records: the deployment JSON may retain the original key.
+  the key your deployment operator publishes: `attestation_public_key` in your
+  trusted `deployments/<name>.json` (the keeper key when no separate key is set;
+  records written before this field have only `keeper_public_key`). The running
+  deployment also publishes the key it signs with now, as
+  `attestation_signing_key` in `GET /v1/config` and
+  `VERITY_ATTESTATION_SIGNING_KEY` in `/.well-known/stellar.toml`. Fetch these
+  over HTTPS from the operator's domain to cross-check the record. If the signing
+  key rotates, **independently** verify the replacement public key with your
+  deployment operator and explicitly pin it with
+  `TRUSTED_ATTESTATION_PUBLIC_KEY` (or `TRUSTED_KEEPER_PUBLIC_KEY`) for new
+  attestations. Keep the old pin for historical records: the deployment JSON may
+  retain the original key.
   Never derive a trusted key from this unverified response.
 - `delivered_to` is `null`: the record is signed and served by the API,
   with nothing pushed to Stellar 8004 or any other registry.
@@ -823,9 +865,9 @@ uses `verifyAttestation` from the [TypeScript SDK](#typescript-sdk), so it
 builds the SDK and runs inside `packages/sdk`.
 Set `SUBMISSION_ID` to a real settled UUID. `API` defaults to the local
 backend; `DEPLOYMENT` selects the trusted deployment file (default `testnet`).
-If your keeper rotated, first verify its **new** G-address through a
+If your signing key rotated, first verify its **new** G-address through a
 separately authenticated operator/deployment channel, then run the example
-with `TRUSTED_KEEPER_PUBLIC_KEY=G...` to explicitly trust it. Do not set the
+with `TRUSTED_ATTESTATION_PUBLIC_KEY=G...` to explicitly trust it. Do not set the
 override to `att.signer` or copy the response value before verifying its
 provenance. An old attestation must still be checked against its old key.
 Select the **trusted deployment configuration for the specific submission**,
@@ -850,7 +892,11 @@ if (!response.ok) throw new Error(`Attestation HTTP ${response.status}: ${await 
 const att = await response.json();
 
 const payload = verifyAttestation(att, {
-  trustedSigner: process.env.TRUSTED_KEEPER_PUBLIC_KEY ?? deployment.keeper_public_key,
+  trustedSigner:
+    process.env.TRUSTED_ATTESTATION_PUBLIC_KEY ??
+    process.env.TRUSTED_KEEPER_PUBLIC_KEY ??
+    deployment.attestation_public_key ??
+    deployment.keeper_public_key,
   networkPassphrase: deployment.network_passphrase,
   escrowGateContractId: deployment.escrow_gate_contract_id,
   submissionId: id,
@@ -868,7 +914,7 @@ your trusted key; and `schema` is `verity.attestation.v2`, with
 `subject.submission_id`, `network_passphrase` and `escrow_gate_contract_id`
 matching the request and your deployment record.
 
-A valid signature shows that Verity's keeper key attested to these verdict
+A valid signature shows that Verity's attestation key attested to these verdict
 record bytes; it is not a cryptographic proof of correctness. Check the
 signed record's `finalize_tx_hash` and the contract for the verdict itself:
 the contract is the authority. `claim.attestations` contains only votes the
@@ -910,7 +956,7 @@ full tally.
   schema is not published.
 - **False-accept rate** needs a manual audit sample and is reported as `null`.
 - **One backend instance** runs the indexer and keeper; artifacts are on its
-  local disk; webhooks are delivered once with no retry.
+  local disk; webhook retries stop after 8 attempts, about two hours.
 - **Containers.** CI builds the three images, and its `compose-up` job starts
   Postgres, the migration, the backend and the dashboard from
   `docker-compose.yml` with throwaway keys against the dev deployment's

@@ -6,6 +6,7 @@ import { server } from "../chain/rpc.js";
 import { env } from "../config/env.js";
 import { fromChainVerdict, fromChainResolution, fromChainResolutionMethod, challengeResolutionMethod } from "../chain/mappers.js";
 import {
+  assignmentEntropyOf,
   assignReplayJobs,
   escalateAgentPendingSubmissions,
   escalateToFullReplay,
@@ -195,7 +196,7 @@ export async function handleEvent(
           .executeTakeFirst();
       }
       if (row) {
-        await adoptSubmission(row, chainSubmissionId, txHash, v.escrow_value);
+        await adoptSubmission(row, chainSubmissionId, txHash, ledger, v.escrow_value);
       }
       break;
     }
@@ -222,7 +223,7 @@ export async function handleEvent(
           .values({
             stellar_account: account,
             stake_amount: v.stake_amount.toString(),
-            stake_asset: "native",
+            stake_asset: env.BOND_ASSET_CONTRACT_ID,
             active: v.active,
           })
           .execute();
@@ -284,7 +285,7 @@ export async function handleEvent(
           .values({
             stellar_account: v.reexecutor,
             stake_amount: info.stake_amount.toString(),
-            stake_asset: "native",
+            stake_asset: env.BOND_ASSET_CONTRACT_ID,
             active: info.active,
             approved: info.approved,
           })
@@ -344,12 +345,9 @@ export async function handleEvent(
           await escalateToFullReplay(sub.id);
           await escalateAgentPendingSubmissions(sub.agent_id, sub.id);
         }
-        // Opportunistic: the vote above is already recorded, and the
-        // scheduler retries early finalization on its own, so a failure
-        // here must never cost us the event.
-        await maybeEarlyFinalize(sub.id, chainSubmissionId).catch((err) =>
-          console.error(`[indexer] early finalize of submission #${chainSubmissionId} failed, scheduler will retry:`, err)
-        );
+        // Not awaited: finalize() queues behind every other keeper
+        // transaction, and event processing must not wait for that.
+        startEarlyFinalize(sub.id, chainSubmissionId);
       }
       break;
     }
@@ -521,7 +519,9 @@ export async function handleEvent(
 
 export interface AdoptableSubmission {
   id: string;
+  agent_id: string;
   task_type: TaskType;
+  assignment_entropy: string | null;
   escrow_value: string | null;
   min_challenger_bond: string | null;
   challenge_window_s: number;
@@ -535,8 +535,16 @@ export async function adoptSubmission(
   row: AdoptableSubmission,
   chainSubmissionId: string,
   txHash: string,
+  /** The ledger the submit transaction is in. */
+  ledger: number,
   escrowValue?: bigint
 ): Promise<void> {
+  // Before anything is written: without the ledger's hash the row is not
+  // adopted at all, and the event (or the purge pass) comes back to it.
+  await assignmentEntropyOf(
+    { ...row, chain_submission_id: chainSubmissionId, chain_tx_hash: txHash },
+    ledger
+  );
   const sub = await indexerChain.readSubmission(chainSubmissionId);
   await db
     .updateTable("submission")
@@ -562,6 +570,7 @@ export async function adoptSubmission(
     submissionId: row.id,
     chainSubmissionId,
     taskType: row.task_type,
+    agentId: row.agent_id,
   });
 }
 
@@ -583,6 +592,38 @@ export async function maybeEarlyFinalize(submissionRowId: string, chainSubmissio
   await recordTerminalVerdict(submissionRowId, status, txHash, undefined, {
     readSubmission: indexerChain.readSubmission,
   });
+}
+
+/** Early finalizations the event loop started and has not seen finish, by
+ * submission row id. */
+const inFlightFinalizes = new Map<string, Promise<void>>();
+
+/** Runs maybeEarlyFinalize beside the event loop, one at a time per
+ * submission. Opportunistic: the vote is already recorded and the scheduler's
+ * earlyFinalizeOnce retries every tick, so a failure, or a vote that arrives
+ * while an attempt is running, only waits for the next tick. */
+function startEarlyFinalize(submissionRowId: string, chainSubmissionId: string): void {
+  if (inFlightFinalizes.has(submissionRowId)) return;
+  const attempt = maybeEarlyFinalize(submissionRowId, chainSubmissionId)
+    .catch((err) =>
+      console.error(`[indexer] early finalize of submission #${chainSubmissionId} failed, scheduler will retry:`, err)
+    )
+    .finally(() => inFlightFinalizes.delete(submissionRowId));
+  inFlightFinalizes.set(submissionRowId, attempt);
+}
+
+/** For shutdown: waits up to `timeoutMs` for the early finalizations in flight
+ * and returns the row ids of the submissions whose attempt is still running. */
+export async function waitForInFlightFinalizes(timeoutMs: number): Promise<string[]> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all(inFlightFinalizes.values()),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  return [...inFlightFinalizes.keys()];
 }
 
 /** Consecutive deterministic failures on the same event, so one permanently
@@ -648,10 +689,11 @@ export async function pollOnce(): Promise<number> {
   return processed;
 }
 
-/** Self-rescheduling, never overlapping: a slow poll (e.g. one that submits
- * a finalize tx and waits ~3-5s for confirmation) must fully finish before
- * the next tick starts, or two ticks can both observe the same unprocessed
- * event and race to finalize the same submission concurrently. */
+/** Self-rescheduling, never overlapping: a slow poll must fully finish before
+ * the next tick starts, so two ticks cannot process the same events and move
+ * the cursor against each other. The loop only mirrors chain state: it never
+ * waits on a keeper transaction (early finalize runs beside it, serialised by
+ * the keeper lock, and recording a verdict is idempotent). */
 export function startIndexer(intervalMs = 4000): { stop: () => void } {
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;

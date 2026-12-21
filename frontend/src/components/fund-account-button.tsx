@@ -18,7 +18,7 @@ export function FundAccountButton({
   bondAsset?: Pick<BondAsset, "symbol">;
   networkPassphrase?: string;
 } = {}) {
-  const { account, connecting, login } = useWallet();
+  const { account, restoring, connecting, login } = useWallet();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const symbol = bondAsset?.symbol ?? "XLM";
@@ -39,6 +39,14 @@ export function FundAccountButton({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (restoring) {
+    return (
+      <Button variant="secondary" disabled aria-busy="true">
+        Checking session...
+      </Button>
+    );
   }
 
   if (!account) {
